@@ -82,6 +82,95 @@ baixar_com_retry() {
   exit 1
 }
 
+# ============================================================
+# 23/12/2026 (estrategia de 14 dias): Shorts com roteiro proprio, em vez de
+# pedacos cortados do video longo. O n8n manda client_payload.shorts =
+# [{titulo, texto, audioUrl, videoUrls:[...]}, ...] e somenteShorts=true/false.
+# ============================================================
+EVENTO="${GITHUB_EVENT_PATH:-/dev/null}"
+QTD_SHORTS=$(jq -r '(.client_payload.shorts // []) | length' "$EVENTO" 2>/dev/null || echo 0)
+SOMENTE_SHORTS=$(jq -r '.client_payload.somenteShorts // false' "$EVENTO" 2>/dev/null || echo false)
+fazer_shorts_proprios() {
+  cat > short_legenda.py << 'PYEOF'
+import json, os, re, sys
+from faster_whisper import WhisperModel
+n = sys.argv[1]
+ev = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))
+texto = ev["client_payload"]["shorts"][int(n) - 1].get("texto", "")
+segs, _ = WhisperModel("small", device="cpu", compute_type="int8").transcribe(f"voz_{n}.m4a", word_timestamps=True, language="en", initial_prompt=texto[:400])
+pal = [[w.start, w.end, w.word.strip()] for s in segs for w in s.words if w.word.strip()]
+certo = texto.split()
+if len(certo) == len(pal):
+    for p, t in zip(pal, certo): p[2] = t
+print(f"short {n}: {len(pal)} palavras ouvidas, {len(certo)} no roteiro")
+if not pal: sys.exit("sem fala no audio")
+t = lambda s: f"{int(s//3600)}:{int(s%3600//60):02d}:{s%60:05.2f}"
+grupos, g = [], []
+for p in pal:
+    if g and (len(g) >= 3 or p[0] - g[-1][1] > 0.4 or re.search(r"[.!?,]$", g[-1][2]) or len(" ".join(x[2] for x in g + [p])) > 18):
+        grupos.append(g); g = []
+    g.append(p)
+if g: grupos.append(g)
+ev_l = []
+for k, g in enumerate(grupos):
+    prox = grupos[k + 1][0][0] if k + 1 < len(grupos) else g[-1][1] + 0.4
+    for i, p in enumerate(g):
+        fim = g[i + 1][0] if i + 1 < len(g) else min(prox, p[1] + 0.35)
+        if fim <= p[0]: continue
+        frase = " ".join(("{\\c&H00D7FF&}" + x[2].upper() + "{\\c&HFFFFFF&}") if j == i else x[2].upper() for j, x in enumerate(g))
+        ev_l.append(f"Dialogue: 0,{t(p[0])},{t(fim)},S,,0,0,0,,{frase}")
+open(f"short_{n}.ass", "w", encoding="utf-8").write("""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: S,DejaVu Sans,82,&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,1,0,0,0,100,100,0,0,1,8,3,2,70,70,620,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+""" + "\n".join(ev_l))
+PYEOF
+  local s
+  for ((s=1; s<=QTD_SHORTS; s++)); do
+    echo "== Short proprio $s =="
+    baixar_com_retry "$(jq -r ".client_payload.shorts[$((s-1))].audioUrl" "$EVENTO")" "voz_$s.mp3"
+    ffmpeg -y -i "voz_$s.mp3" -af "loudnorm=I=-15:TP=-1.5:LRA=11,apad=pad_dur=0.4" -ar 44100 -ac 2 -c:a aac -b:a 160k "voz_$s.m4a" -loglevel error
+    local dur qtd parte i url dc ini
+    dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "voz_$s.m4a")
+    if (( $(echo "$dur > 59.5 || $dur < 15" | bc -l) )); then echo "ERRO: short $s com ${dur}s (fora de 15 a 59s)"; exit 1; fi
+    qtd=$(jq ".client_payload.shorts[$((s-1))].videoUrls | length" "$EVENTO")
+    parte=$(echo "$dur / $qtd" | bc -l)
+    > "cenas_$s.txt"
+    for ((i=0; i<qtd; i++)); do
+      url=$(jq -r ".client_payload.shorts[$((s-1))].videoUrls[$i]" "$EVENTO")
+      curl -sL --fail --retry 4 --max-time 120 -o "clipe.mp4" "$url"
+      dc=$(ffprobe -v error -show_entries format=duration -of csv=p=0 clipe.mp4)
+      ini=$(echo "x=($dc - $parte)/3; if (x<0) 0 else x" | bc -l)
+      ffmpeg -y -ss "$ini" -stream_loop -1 -i clipe.mp4 -t "$parte" -an \
+        -vf "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1" \
+        -c:v libx264 -preset veryfast -crf 19 -pix_fmt yuv420p "cena_${s}_$i.mp4" -loglevel error
+      echo "file '$(pwd)/cena_${s}_$i.mp4'" >> "cenas_$s.txt"
+    done
+    ffmpeg -y -f concat -safe 0 -i "cenas_$s.txt" -c copy "mudo_$s.mp4" -loglevel error
+    python3 short_legenda.py "$s"
+    ffmpeg -y -i "mudo_$s.mp4" -i "voz_$s.m4a" -vf "tpad=stop_mode=clone:stop_duration=2,ass=short_$s.ass:fontsdir=/usr/share/fonts" \
+      -t "$dur" -map 0:v -map 1:a -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -c:a copy -movflags +faststart "short_$s.mp4" -loglevel error
+    ffprobe -v error -show_entries stream=codec_type,duration -of csv=p=0 "short_$s.mp4"
+  done
+}
+if [ "$SOMENTE_SHORTS" = "true" ]; then
+  [ "$QTD_SHORTS" -ge 2 ] || { echo "ERRO: faltam shorts no pedido"; exit 1; }
+  fazer_shorts_proprios
+  # a publicacao espera 4 arquivos; sem video longo, estes dois sao so marcadores e nao vao pro YouTube
+  cp short_1.mp4 video_final.mp4
+  ffmpeg -y -ss 1 -i short_1.mp4 -frames:v 1 thumbnail.jpg -loglevel error
+  ls -la short_1.mp4 short_2.mp4
+  exit 0
+fi
+
 echo "== Baixando blocos da narracao =="
 echo "$AUDIO_URLS_JSON" | jq -r '.[]' | nl -w2 -nrz | while read -r idx url; do
   baixar_com_retry "$url" "audio_${idx}.mp3"
@@ -279,8 +368,12 @@ gerar_short() {
       [base]drawtext=fontfile=${FONT}:text='Subscribe for more!':fontsize=48:fontcolor=white:borderw=8:bordercolor=black@0.85:shadowx=3:shadowy=3:shadowcolor=black@0.6:box=1:boxcolor=black@0.35:boxborderw=16:x=(w-text_w)/2:y=140" \
     -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac "$OUT" -loglevel error
 }
-gerar_short "$INICIO_SHORT_1" "short_1.mp4"
-gerar_short "$INICIO_SHORT_2" "short_2.mp4"
+if [ "$QTD_SHORTS" -ge 2 ]; then
+  fazer_shorts_proprios
+else
+  gerar_short "$INICIO_SHORT_1" "short_1.mp4"
+  gerar_short "$INICIO_SHORT_2" "short_2.mp4"
+fi
 echo "== Shorts gerados =="
 ls -la short_1.mp4 short_2.mp4
 
