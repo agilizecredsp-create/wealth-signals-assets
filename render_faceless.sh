@@ -87,6 +87,8 @@ baixar_com_retry() {
 # pedacos cortados do video longo. O n8n manda client_payload.shorts =
 # [{titulo, texto, audioUrl, videoUrls:[...]}, ...] e somenteShorts=true/false.
 # ============================================================
+set -E
+trap 'echo "::error::parou na linha $LINENO: ${BASH_COMMAND:0:200}"' ERR
 EVENTO="${GITHUB_EVENT_PATH:-/dev/null}"
 QTD_SHORTS=$(jq -r '(.client_payload.shorts // []) | length' "$EVENTO" 2>/dev/null || echo 0)
 SOMENTE_SHORTS=$(jq -r '.client_payload.somenteShorts // false' "$EVENTO" 2>/dev/null || echo false)
@@ -142,14 +144,24 @@ PYEOF
     dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "voz_$s.m4a")
     if (( $(echo "$dur > 59.5 || $dur < 15" | bc -l) )); then echo "ERRO: short $s com ${dur}s (fora de 15 a 59s)"; exit 1; fi
     qtd=$(jq ".client_payload.shorts[$((s-1))].videoUrls | length" "$EVENTO")
-    parte=$(echo "$dur / $qtd" | bc -l)
-    > "cenas_$s.txt"
+    # baixa tudo antes; clipe que falhar e pulado, e o tempo e dividido entre os que vieram
+    local bons=0
     for ((i=0; i<qtd; i++)); do
       url=$(jq -r ".client_payload.shorts[$((s-1))].videoUrls[$i]" "$EVENTO")
-      curl -sL --fail --retry 4 --max-time 120 -o "clipe.mp4" "$url"
-      dc=$(ffprobe -v error -show_entries format=duration -of csv=p=0 clipe.mp4)
-      ini=$(echo "x=($dc - $parte)/3; if (x<0) 0 else x" | bc -l)
-      ffmpeg -y -ss "$ini" -stream_loop -1 -i clipe.mp4 -t "$parte" -an \
+      if curl -sL --fail --retry 4 --retry-all-errors --max-time 180 -A "Mozilla/5.0" -o "clipe_${s}_$bons.mp4" "$url" \
+        && dc=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "clipe_${s}_$bons.mp4") && [ -n "$dc" ] && [ "$dc" != "N/A" ]; then
+        bons=$((bons+1))
+      else
+        echo "::warning::short $s: clipe $i nao veio: $url"
+      fi
+    done
+    if [ "$bons" -lt 5 ]; then echo "::error::short $s com so $bons cenas"; exit 1; fi
+    parte=$(echo "$dur / $bons" | bc -l)
+    > "cenas_$s.txt"
+    for ((i=0; i<bons; i++)); do
+      dc=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "clipe_${s}_$i.mp4")
+      ini=$(echo "x=($dc - $parte)/3; if (x<0) x=0; x" | bc -l)
+      ffmpeg -y -stream_loop -1 -ss "$ini" -i "clipe_${s}_$i.mp4" -t "$parte" -an \
         -vf "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1" \
         -c:v libx264 -preset veryfast -crf 19 -pix_fmt yuv420p "cena_${s}_$i.mp4" -loglevel error
       echo "file '$(pwd)/cena_${s}_$i.mp4'" >> "cenas_$s.txt"
