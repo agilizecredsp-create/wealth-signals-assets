@@ -92,6 +92,13 @@ trap 'echo "::error::parou na linha $LINENO: ${BASH_COMMAND:0:200}"' ERR
 EVENTO="${GITHUB_EVENT_PATH:-/dev/null}"
 QTD_SHORTS=$(jq -r '(.client_payload.shorts // []) | length' "$EVENTO" 2>/dev/null || echo 0)
 SOMENTE_SHORTS=$(jq -r '.client_payload.somenteShorts // false' "$EVENTO" 2>/dev/null || echo false)
+cortar_cena() {
+  # in/out_range: clipe em cor "cheia" (yuvj420p) derrubava o ffmpeg novo
+  ffmpeg -y -stream_loop -1 -ss "$2" -i "$1" -t "$3" -an \
+    -vf "scale=1080:1920:force_original_aspect_ratio=increase:out_range=tv,format=yuv420p,crop=1080:1920,fps=30,setsar=1" \
+    -color_range tv -c:v libx264 -preset veryfast -crf 19 -pix_fmt yuv420p "$4" -loglevel error 2> cena_erro.txt \
+    || { echo "::warning::$(tr '\n' ' ' < cena_erro.txt | head -c 300)"; return 1; }
+}
 fazer_shorts_proprios() {
   cat > short_legenda.py << 'PYEOF'
 import difflib, json, os, re, sys
@@ -180,9 +187,8 @@ PYEOF
     for ((i=0; i<bons; i++)); do
       dc=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "clipe_${s}_$i.mp4")
       ini=$(echo "x=($dc - $parte)/3; if (x<0) x=0; x" | bc -l)
-      ffmpeg -y -stream_loop -1 -ss "$ini" -i "clipe_${s}_$i.mp4" -t "$parte" -an \
-        -vf "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1" \
-        -c:v libx264 -preset veryfast -crf 19 -pix_fmt yuv420p "cena_${s}_$i.mp4" -loglevel error
+      cortar_cena "clipe_${s}_$i.mp4" "$ini" "$parte" "cena_${s}_$i.mp4" \
+        || { echo "::warning::short $s: cena $i trocada pela vizinha"; cortar_cena "clipe_${s}_$(( (i+1) % bons )).mp4" 0 "$parte" "cena_${s}_$i.mp4"; }
       echo "file '$(pwd)/cena_${s}_$i.mp4'" >> "cenas_$s.txt"
     done
     ffmpeg -y -f concat -safe 0 -i "cenas_$s.txt" -c copy "mudo_$s.mp4" -loglevel error
