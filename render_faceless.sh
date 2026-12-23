@@ -94,18 +94,37 @@ QTD_SHORTS=$(jq -r '(.client_payload.shorts // []) | length' "$EVENTO" 2>/dev/nu
 SOMENTE_SHORTS=$(jq -r '.client_payload.somenteShorts // false' "$EVENTO" 2>/dev/null || echo false)
 fazer_shorts_proprios() {
   cat > short_legenda.py << 'PYEOF'
-import json, os, re, sys
+import difflib, json, os, re, sys
 from faster_whisper import WhisperModel
 n = sys.argv[1]
 ev = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))
 texto = ev["client_payload"]["shorts"][int(n) - 1].get("texto", "")
-segs, _ = WhisperModel("small", device="cpu", compute_type="int8").transcribe(f"voz_{n}.m4a", word_timestamps=True, language="en", initial_prompt=texto[:400])
+segs, _ = WhisperModel("small", device="cpu", compute_type="int8").transcribe(f"voz_{n}.m4a", word_timestamps=True, language="en", condition_on_previous_text=False)
 pal = [[w.start, w.end, w.word.strip()] for s in segs for w in s.words if w.word.strip()]
+# legenda = palavras do ROTEIRO, no tempo em que cada uma foi ouvida
 certo = texto.split()
-if len(certo) == len(pal):
-    for p, t in zip(pal, certo): p[2] = t
-print(f"short {n}: {len(pal)} palavras ouvidas, {len(certo)} no roteiro")
-if not pal: sys.exit("sem fala no audio")
+limpa = lambda w: re.sub(r"[^a-z0-9]", "", w.lower())
+casadas = {}
+for b in difflib.SequenceMatcher(None, [limpa(w) for w in certo], [limpa(p[2]) for p in pal], autojunk=False).get_matching_blocks():
+    for k in range(b.size): casadas[b.a + k] = pal[b.b + k]
+print(f"short {n}: {len(certo)} palavras no roteiro, {len(casadas)} encontradas na voz")
+if len(casadas) < 0.7 * len(certo):
+    sys.exit(f"::error::short {n}: so {len(casadas)} de {len(certo)} palavras encontradas na voz")
+novo, i = [], 0
+fim_voz = pal[-1][1]
+while i < len(certo):
+    if i in casadas:
+        novo.append([casadas[i][0], casadas[i][1], certo[i]]); i += 1; continue
+    j = i
+    while j < len(certo) and j not in casadas: j += 1
+    a = novo[-1][1] if novo else 0.0
+    z = casadas[j][0] if j < len(certo) else max(fim_voz, a + 0.25 * (j - i))
+    passo = max(0.05, (z - a) / (j - i))
+    for k in range(i, j): novo.append([a + passo * (k - i), a + passo * (k - i + 1), certo[k]])
+    i = j
+pal = novo
+buraco = max([pal[0][0]] + [pal[k + 1][0] - pal[k][1] for k in range(len(pal) - 1)])
+if buraco > 2.5: sys.exit(f"::error::short {n}: legenda com buraco de {buraco:.1f}s")
 t = lambda s: f"{int(s//3600)}:{int(s%3600//60):02d}:{s%60:05.2f}"
 grupos, g = [], []
 for p in pal:
